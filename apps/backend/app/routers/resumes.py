@@ -691,7 +691,7 @@ async def improve_resume_preview_endpoint(
                 language=language,
                 prompt_id=prompt_id,
             ),
-            timeout=240.0,  # 4-minute hard limit
+            timeout=2400.0,  # 4-minute hard limit
         )
     except asyncio.TimeoutError:
         logger.error(

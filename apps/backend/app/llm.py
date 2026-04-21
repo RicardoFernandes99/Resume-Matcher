@@ -36,8 +36,8 @@ litellm.drop_params = True
 litellm.modify_params = True
 
 # LLM timeout configuration (seconds) - base values
-LLM_TIMEOUT_HEALTH_CHECK = 30
-LLM_TIMEOUT_COMPLETION = 120
+LLM_TIMEOUT_HEALTH_CHECK = 120
+LLM_TIMEOUT_COMPLETION = 600
 LLM_TIMEOUT_JSON = 180  # JSON completions may take longer
 
 # JSON-010: JSON extraction safety limits
@@ -885,6 +885,31 @@ def _extract_json(content: str, _depth: int = 0) -> str:
     raise ValueError(f"No JSON found in response: {original[:200]}")
 
 
+def _build_json_retry_prompt(
+    prompt: str,
+    reason: Literal["parse_error", "no_json", "truncated"],
+) -> str:
+    """Append a targeted correction hint for JSON retries."""
+    if reason == "truncated":
+        instruction = (
+            "IMPORTANT: Output the COMPLETE JSON object with ALL sections "
+            "including personalInfo. Do not truncate."
+        )
+    elif reason == "no_json":
+        instruction = (
+            "IMPORTANT: Output ONLY a valid JSON object. Start with { and end "
+            "with }. Do not include thinking process, analysis, markdown, or "
+            "any text before or after the JSON."
+        )
+    else:
+        instruction = (
+            "IMPORTANT: Output ONLY a valid JSON object. Start with { and end "
+            "with }. No explanations, no markdown."
+        )
+
+    return f"{prompt}\n\n{instruction}"
+
+
 async def complete_json(
     prompt: str,
     system_prompt: str | None = None,
@@ -925,6 +950,11 @@ async def complete_json(
             }
             if config.reasoning_effort:
                 kwargs["reasoning_effort"] = config.reasoning_effort
+            elif config.provider == "ollama" and use_json_mode:
+                # Ollama thinking models enable reasoning by default. For JSON
+                # completions, explicitly disable thinking so the adapter maps
+                # this to `think=false` and returns structured content only.
+                kwargs["reasoning_effort"] = ""
 
             # Add JSON mode if supported
             if use_json_mode:
@@ -951,9 +981,8 @@ async def complete_json(
                         attempt + 1,
                         retries + 1,
                     )
-                    messages[-1]["content"] = (
-                        prompt
-                        + "\n\nIMPORTANT: Output the COMPLETE JSON object with ALL sections including personalInfo. Do not truncate."
+                    messages[-1]["content"] = _build_json_retry_prompt(
+                        prompt, "truncated"
                     )
                     continue
                 logging.warning(
@@ -966,9 +995,8 @@ async def complete_json(
             # Content quality — malformed JSON, retry with prompt hint
             logging.warning(f"JSON parse failed (attempt {attempt + 1}): {e}")
             if attempt < retries:
-                messages[-1]["content"] = (
-                    prompt
-                    + "\n\nIMPORTANT: Output ONLY a valid JSON object. Start with { and end with }."
+                messages[-1]["content"] = _build_json_retry_prompt(
+                    prompt, "parse_error"
                 )
                 continue
             raise ValueError(
@@ -978,6 +1006,10 @@ async def complete_json(
             # Content quality — empty response, JSON extraction failure
             logging.warning(f"Content extraction failed (attempt {attempt + 1}): {e}")
             if attempt < retries:
+                reason: Literal["parse_error", "no_json", "truncated"] = "parse_error"
+                if "No JSON found in response" in str(e):
+                    reason = "no_json"
+                messages[-1]["content"] = _build_json_retry_prompt(prompt, reason)
                 continue
             raise
 
